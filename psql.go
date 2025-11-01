@@ -9,7 +9,7 @@ import (
 	"github.com/jackc/pgx/v5"
 )
 
-const batchSize = 2 << 12
+const batchSize = 2 << 14
 
 type psqlDB struct {
 	conn  *pgx.Conn
@@ -95,13 +95,16 @@ func psqlConnString() string {
 const schema = `
 CREATE TABLE telemetry (
     time TIMESTAMPTZ NOT NULL,
-    device varchar(32) NOT NULL,
-    field varchar(32) NOT NULL,
+    device TEXT NOT NULL,
+    field TEXT NOT NULL,
     value DOUBLE PRECISION NOT NULL
+) WITH (
+  tsdb.hypertable,
+  tsdb.partition_column='time',
+  tsdb.segmentby='device, field',
+  tsdb.orderby='time DESC'
 );
 `
-
-//SELECT create_hypertable('telemetry', by_range('time'));
 
 func (d *psqlDB) initSchema(ctx context.Context) {
 	var exists bool

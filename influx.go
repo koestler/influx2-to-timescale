@@ -20,7 +20,7 @@ func influxClient() influxdb2.Client {
 	client := influxdb2.NewClientWithOptions(
 		influxURL, influxToken,
 		influxdb2.DefaultOptions().
-			SetHTTPRequestTimeout(3600*24), // set request timeout to 24 hours
+			SetHTTPRequestTimeout(3600*24*7), // 7 days
 	)
 	return client
 }

@@ -3,6 +3,10 @@ package main
 import (
 	"context"
 	"fmt"
+	"log"
+	"net/http"
+	_ "net/http/pprof"
+	"time"
 )
 
 const query = `from(bucket: "sensor")
@@ -13,10 +17,16 @@ const query = `from(bucket: "sensor")
   |> filter(fn: (r) => r["field"] == "Power")`
 
 func main() {
-	ic := influxClient()
-	ia := ic.QueryAPI(influxOrg())
+	pprof()
 
 	ctx := context.Background()
+
+	ic := influxClient()
+	defer ic.Close()
+	ia := ic.QueryAPI(influxOrg())
+
+	db := newPsqlDB()
+	defer db.Close(ctx)
 
 	result, err := ia.Query(ctx, query)
 	if err != nil {
@@ -30,9 +40,26 @@ func main() {
 	stats := NewStats()
 	defer stats.Close()
 	for result.Next() {
+		r := result.Record()
+		t := r.ValueByKey("_time").(time.Time)
+		device := r.ValueByKey("device").(string)
+		field := r.ValueByKey("field").(string)
+		value, ok := r.ValueByKey("_value").(float64)
+		if !ok {
+			fmt.Printf("invalid value type for _value: %T\n", r.ValueByKey("_value"))
+		}
+
+		db.WritePoint(ctx, t, device, field, value)
+
 		stats.Add(1)
 	}
 	if result.Err() != nil {
 		fmt.Printf("Query error: %s\n", result.Err().Error())
 	}
+}
+
+func pprof() {
+	go func() {
+		log.Println(http.ListenAndServe("localhost:6060", nil))
+	}()
 }

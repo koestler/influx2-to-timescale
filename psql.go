@@ -9,20 +9,22 @@ import (
 	"github.com/jackc/pgx/v5"
 )
 
-const batchSize = 2 << 14
+const batchSize = 2 << 11
 
 type psqlDB struct {
 	conn  *pgx.Conn
 	close func()
 
-	batch []row
+	batch     []row
+	deviceIDs map[string]int
+	fieldIDs  map[string]int
 }
 
 type row struct {
-	time   time.Time
-	device string
-	field  string
-	value  float64
+	time     time.Time
+	deviceID int
+	fieldID  int
+	value    float64
 }
 
 func newPsqlDB() *psqlDB {
@@ -36,9 +38,11 @@ func newPsqlDB() *psqlDB {
 	fmt.Printf("batch size: %d\n", batchSize)
 
 	d := &psqlDB{
-		conn:  conn,
-		close: cancel,
-		batch: make([]row, 0, batchSize),
+		conn:      conn,
+		close:     cancel,
+		batch:     make([]row, 0, batchSize),
+		deviceIDs: make(map[string]int),
+		fieldIDs:  make(map[string]int),
 	}
 
 	d.initSchema(ctx)
@@ -53,11 +57,15 @@ func (d *psqlDB) Close(ctx context.Context) {
 }
 
 func (d *psqlDB) WritePoint(ctx context.Context, t time.Time, device string, field string, value float64) {
+	deviceID := d.getDeviceID(ctx, device)
+	fieldID := d.getFieldID(ctx, field)
+
 	d.batch = append(d.batch, row{
-		time:   t,
-		device: device,
-		field:  field,
-		value:  value,
+		time:     t,
+		deviceID: deviceID,
+		fieldID:  fieldID,
+
+		value: value,
 	})
 	if len(d.batch) >= batchSize {
 		d.sendBatch(ctx)
@@ -72,16 +80,48 @@ func (d *psqlDB) sendBatch(ctx context.Context) {
 	_, err := d.conn.CopyFrom(
 		ctx,
 		pgx.Identifier{"telemetry"},
-		[]string{"time", "device", "field", "value"},
+		[]string{"time", "device_id", "field_id", "value"},
 		pgx.CopyFromSlice(len(d.batch), func(i int) ([]interface{}, error) {
 			r := d.batch[i]
-			return []interface{}{r.time, r.device, r.field, r.value}, nil
+			return []interface{}{r.time, r.deviceID, r.fieldID, r.value}, nil
 		}),
 	)
 	d.batch = d.batch[:0]
 	if err != nil {
 		panic("psql copy from error: " + err.Error())
 	}
+}
+
+func (d *psqlDB) getDeviceID(ctx context.Context, name string) int {
+	if id, ok := d.deviceIDs[name]; ok {
+		return id
+	}
+
+	var deviceID int
+	q := `INSERT INTO device (name) VALUES ($1) ON CONFLICT (name) DO UPDATE SET name=EXCLUDED.name RETURNING device_id`
+	err := d.conn.QueryRow(ctx, q, name).Scan(&deviceID)
+	if err != nil {
+		panic("psql getDeviceID error: " + err.Error())
+	}
+	fmt.Printf("new device: %s -> %d\n", name, deviceID)
+	d.deviceIDs[name] = deviceID
+	return deviceID
+}
+
+func (d *psqlDB) getFieldID(ctx context.Context, name string) int {
+	if id, ok := d.fieldIDs[name]; ok {
+		return id
+	}
+
+	var fieldID int
+	q := `INSERT INTO field (name) VALUES ($1) ON CONFLICT (name) DO UPDATE SET name=EXCLUDED.name RETURNING field_id`
+	err := d.conn.QueryRow(ctx, q, name).Scan(&fieldID)
+	if err != nil {
+		panic("psql getFieldID error: " + err.Error())
+	}
+	fmt.Printf("new field: %s -> %d\n", name, fieldID)
+	d.fieldIDs[name] = fieldID
+	return fieldID
 }
 
 func psqlConnString() string {
@@ -93,15 +133,25 @@ func psqlConnString() string {
 }
 
 const schema = `
+CREATE TABLE device (
+  device_id SERIAL PRIMARY KEY,
+  name TEXT NOT NULL UNIQUE
+);
+
+CREATE TABLE field (
+  field_id SERIAL PRIMARY KEY,
+  name TEXT NOT NULL UNIQUE
+);
+
 CREATE TABLE telemetry (
     time TIMESTAMPTZ NOT NULL,
-    device TEXT NOT NULL,
-    field TEXT NOT NULL,
+    device_id INT NOT NULL,
+	field_id INT NOT NULL ,
     value DOUBLE PRECISION NOT NULL
 ) WITH (
   tsdb.hypertable,
   tsdb.partition_column='time',
-  tsdb.segmentby='device, field',
+  tsdb.segmentby='device_id, field_id',
   tsdb.orderby='time DESC'
 );
 `

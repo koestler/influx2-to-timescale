@@ -24,7 +24,7 @@ func main() {
 	ia := ic.QueryAPI(influxOrg())
 
 	db := newPsqlDB()
-	defer db.Close(ctx)
+	defer db.Close()
 
 	result, err := ia.Query(ctx, query)
 	if err != nil {

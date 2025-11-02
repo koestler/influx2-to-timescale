@@ -10,14 +10,17 @@ import (
 )
 
 const batchSize = 2 << 11
+const batchChanSize = 16
 
 type psqlDB struct {
-	conn  *pgx.Conn
-	close func()
+	conn      *pgx.Conn
+	closeConn func()
 
-	batch     []row
-	deviceIDs map[string]int
-	fieldIDs  map[string]int
+	batchNext   []row
+	batchSubmit chan []row
+	closed      chan struct{}
+	deviceIDs   map[string]int
+	fieldIDs    map[string]int
 }
 
 type row struct {
@@ -38,58 +41,71 @@ func newPsqlDB() *psqlDB {
 	fmt.Printf("batch size: %d\n", batchSize)
 
 	d := &psqlDB{
-		conn:      conn,
-		close:     cancel,
-		batch:     make([]row, 0, batchSize),
-		deviceIDs: make(map[string]int),
-		fieldIDs:  make(map[string]int),
+		conn:        conn,
+		closeConn:   cancel,
+		batchNext:   make([]row, 0, batchSize),
+		batchSubmit: make(chan []row, batchChanSize),
+		closed:      make(chan struct{}),
+		deviceIDs:   make(map[string]int),
+		fieldIDs:    make(map[string]int),
 	}
 
 	d.initSchema(ctx)
+	go d.submitBatches(ctx)
 
 	return d
 }
 
-func (d *psqlDB) Close(ctx context.Context) {
-	d.sendBatch(ctx)
-
-	d.close()
+func (d *psqlDB) Close() {
+	fmt.Println("pgsql close")
+	d.Flush()
+	close(d.batchSubmit)
+	<-d.closed
+	d.closeConn()
 }
-
 func (d *psqlDB) WritePoint(ctx context.Context, t time.Time, device string, field string, value float64) {
 	deviceID := d.getDeviceID(ctx, device)
 	fieldID := d.getFieldID(ctx, field)
 
-	d.batch = append(d.batch, row{
+	fmt.Print(".")
+
+	d.batchNext = append(d.batchNext, row{
 		time:     t,
 		deviceID: deviceID,
 		fieldID:  fieldID,
-
-		value: value,
+		value:    value,
 	})
-	if len(d.batch) >= batchSize {
-		d.sendBatch(ctx)
+	if len(d.batchNext) >= batchSize {
+		d.Flush()
 	}
 }
 
-func (d *psqlDB) sendBatch(ctx context.Context) {
-	if len(d.batch) == 0 {
-		return
-	}
+func (d *psqlDB) Flush() {
+	d.batchSubmit <- d.batchNext
+	d.batchNext = make([]row, 0, batchSize)
+}
 
-	_, err := d.conn.CopyFrom(
+func (d *psqlDB) submitBatches(ctx context.Context) {
+	for batch := range d.batchSubmit {
+		d.insertBatch(ctx, batch)
+	}
+}
+
+func (d *psqlDB) insertBatch(ctx context.Context, batch []row) {
+	fmt.Printf("inserting batch %d\n", len(batch))
+	n, err := d.conn.CopyFrom(
 		ctx,
 		pgx.Identifier{"telemetry"},
 		[]string{"time", "device_id", "field_id", "value"},
-		pgx.CopyFromSlice(len(d.batch), func(i int) ([]interface{}, error) {
-			r := d.batch[i]
+		pgx.CopyFromSlice(len(batch), func(i int) ([]interface{}, error) {
+			r := batch[i]
 			return []interface{}{r.time, r.deviceID, r.fieldID, r.value}, nil
 		}),
 	)
-	d.batch = d.batch[:0]
 	if err != nil {
-		panic("psql copy from error: " + err.Error())
+		fmt.Printf("pgsql err: %s\n", err)
 	}
+	fmt.Printf("%d rows inserted\n", n)
 }
 
 func (d *psqlDB) getDeviceID(ctx context.Context, name string) int {
@@ -101,7 +117,7 @@ func (d *psqlDB) getDeviceID(ctx context.Context, name string) int {
 	q := `INSERT INTO device (name) VALUES ($1) ON CONFLICT (name) DO UPDATE SET name=EXCLUDED.name RETURNING device_id`
 	err := d.conn.QueryRow(ctx, q, name).Scan(&deviceID)
 	if err != nil {
-		panic("psql getDeviceID error: " + err.Error())
+		fmt.Printf("psql getDeviceID error: " + err.Error())
 	}
 	fmt.Printf("new device: %s -> %d\n", name, deviceID)
 	d.deviceIDs[name] = deviceID
@@ -117,7 +133,7 @@ func (d *psqlDB) getFieldID(ctx context.Context, name string) int {
 	q := `INSERT INTO field (name) VALUES ($1) ON CONFLICT (name) DO UPDATE SET name=EXCLUDED.name RETURNING field_id`
 	err := d.conn.QueryRow(ctx, q, name).Scan(&fieldID)
 	if err != nil {
-		panic("psql getFieldID error: " + err.Error())
+		fmt.Printf("psql getFieldID error: " + err.Error())
 	}
 	fmt.Printf("new field: %s -> %d\n", name, fieldID)
 	d.fieldIDs[name] = fieldID
@@ -165,7 +181,7 @@ func (d *psqlDB) initSchema(ctx context.Context) {
   )
 `).Scan(&exists)
 	if err != nil {
-		panic("psql check table exists error: " + err.Error())
+		fmt.Printf("psql check table exists error: " + err.Error())
 	}
 	if exists {
 		fmt.Println("psql schema exists already")

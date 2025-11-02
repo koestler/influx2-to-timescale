@@ -10,7 +10,7 @@ import (
 )
 
 const query = `from(bucket: "sensor")
-  |> range(start: 2025-01-01T00:00:00Z)
+  |> range(start: 2024-01-01T00:00:00Z)
   |> filter(fn: (r) => r["_measurement"] == "telemetry")
   |> filter(fn: (r) => r["_field"] == "floatValue")`
 

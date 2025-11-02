@@ -7,13 +7,14 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgxpool"
 )
 
-const batchSize = 2 << 11
-const batchChanSize = 16
+const batchSize = 2 << 12
+const batchChanSize = 2
 
 type psqlDB struct {
-	conn      *pgx.Conn
+	conn      *pgxpool.Pool
 	closeConn func()
 
 	batchNext   []row
@@ -33,7 +34,7 @@ type row struct {
 func newPsqlDB() *psqlDB {
 	ctx, cancel := context.WithCancel(context.Background())
 
-	conn, err := pgx.Connect(ctx, psqlConnString())
+	conn, err := pgxpool.New(ctx, psqlConnString())
 	if err != nil {
 		panic(err)
 	}
@@ -66,9 +67,6 @@ func (d *psqlDB) Close() {
 func (d *psqlDB) WritePoint(ctx context.Context, t time.Time, device string, field string, value float64) {
 	deviceID := d.getDeviceID(ctx, device)
 	fieldID := d.getFieldID(ctx, field)
-
-	fmt.Print(".")
-
 	d.batchNext = append(d.batchNext, row{
 		time:     t,
 		deviceID: deviceID,
@@ -92,8 +90,7 @@ func (d *psqlDB) submitBatches(ctx context.Context) {
 }
 
 func (d *psqlDB) insertBatch(ctx context.Context, batch []row) {
-	fmt.Printf("inserting batch %d\n", len(batch))
-	n, err := d.conn.CopyFrom(
+	_, err := d.conn.CopyFrom(
 		ctx,
 		pgx.Identifier{"telemetry"},
 		[]string{"time", "device_id", "field_id", "value"},
@@ -105,7 +102,6 @@ func (d *psqlDB) insertBatch(ctx context.Context, batch []row) {
 	if err != nil {
 		fmt.Printf("pgsql err: %s\n", err)
 	}
-	fmt.Printf("%d rows inserted\n", n)
 }
 
 func (d *psqlDB) getDeviceID(ctx context.Context, name string) int {
